@@ -1,3 +1,5 @@
+import math
+
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
@@ -22,9 +24,9 @@ async def optimize_portfolio(
     risk_level: float = Form(...),
     max_weight: float = Form(...),
 ):
-    if risk_level <= 0:
-        raise HTTPException(status_code=400, detail="risk_level must be positive")
-    if not (0 < max_weight <= 1):
+    if not math.isfinite(risk_level) or risk_level <= 0:
+        raise HTTPException(status_code=400, detail="risk_level must be a positive finite number")
+    if not math.isfinite(max_weight) or not (0 < max_weight <= 1):
         raise HTTPException(status_code=400, detail="max_weight must be between 0 and 1")
 
     try:

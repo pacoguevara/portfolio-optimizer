@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 from typing import Dict, Iterable, Optional
 
 import cvxpy as cp
@@ -47,9 +48,9 @@ def optimize_portfolio(
     max_weight: float,
 ) -> Dict[str, float]:
     """Maximize expected return subject to volatility, budget, and weight caps."""
-    if risk_level <= 0:
-        raise OptimizationError("risk_level must be positive")
-    if not (0 < max_weight <= 1):
+    if not math.isfinite(risk_level) or risk_level <= 0:
+        raise OptimizationError("risk_level must be a positive finite number")
+    if not math.isfinite(max_weight) or not (0 < max_weight <= 1):
         raise OptimizationError("max_weight must be between 0 and 1")
 
     tickers = [str(c) for c in returns.columns]
@@ -84,11 +85,15 @@ def optimize_portfolio(
     _assert_feasible(weights, sigma, risk_level, max_weight)
 
     rounded = _round_weights(weights, max_weight)
-    return {
+    _assert_feasible(rounded, sigma, risk_level, max_weight)
+    portfolio = {
         ticker: float(weight)
         for ticker, weight in zip(tickers, rounded)
         if weight > 0
     }
+    if abs(sum(portfolio.values()) - 1.0) > 1e-6:
+        raise OptimizationError("Optimizer returned weights that do not sum to 1")
+    return portfolio
 
 
 def _read_csv(content: bytes) -> pd.DataFrame:
@@ -115,23 +120,28 @@ def _normalize_orientation(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
 
-    if _is_index_column(df.columns[0], df.iloc[:, 0]):
-        first_name = df.columns[0]
-        first_values = df.iloc[:, 0]
-        rest_headers_are_dates = _looks_like_dates(df.columns[1:])
-        first_values_are_dates = _looks_like_dates(first_values)
+    first_name = df.columns[0]
+    first_values = df.iloc[:, 0]
+    rest_headers_are_dates = _looks_like_dates(df.columns[1:])
+    first_values_are_dates = _looks_like_dates(first_values)
+    first_name_lower = first_name.lower()
 
-        # Wide format: optional date column, tickers as headers.
-        if first_values_are_dates or first_name.lower() in DATE_COLUMN_NAMES:
-            df = df.iloc[:, 1:]
-        # Long/transposed format: tickers in the first column, dates as headers.
-        elif rest_headers_are_dates and not pd.api.types.is_numeric_dtype(first_values):
-            tickers = first_values.astype(str).str.strip()
-            df = df.iloc[:, 1:]
-            df.index = tickers
-            df = df.T
-        else:
-            df = df.iloc[:, 1:]
+    # Wide format: optional date/index column, tickers as headers.
+    if (
+        first_values_are_dates
+        or first_name_lower in DATE_COLUMN_NAMES
+        or first_name_lower.startswith("unnamed")
+        or first_name == ""
+    ):
+        df = df.iloc[:, 1:]
+    # Transposed format: tickers in the first column, dates as headers.
+    elif first_name_lower in {"ticker", "tickers", "asset", "symbol"} or (
+        rest_headers_are_dates and not _is_mostly_numeric(first_values)
+    ):
+        tickers = first_values.astype(str).str.strip()
+        df = df.iloc[:, 1:]
+        df.index = tickers
+        df = df.T
 
     df.columns = [str(c).strip() for c in df.columns]
     df = df.loc[:, [c for c in df.columns if c and not c.lower().startswith("unnamed")]]
@@ -140,31 +150,49 @@ def _normalize_orientation(df: pd.DataFrame) -> pd.DataFrame:
 
 def _coerce_returns(df: pd.DataFrame) -> pd.DataFrame:
     numeric = df.apply(pd.to_numeric, errors="coerce")
-    numeric = numeric.dropna(axis=1, how="all").dropna(axis=0, how="all")
+    for column in df.columns:
+        original = df[column]
+        missing = original.isna() | original.astype(str).str.strip().isin({"", "nan", "None", "NaN"})
+        invalid = numeric[column].isna() & ~missing
+        if bool(invalid.any()):
+            raise OptimizationError(
+                f"CSV column '{column}' contains non-numeric return values"
+            )
+        if bool(numeric[column].isna().all()):
+            raise OptimizationError(
+                f"CSV column '{column}' does not contain numeric daily returns"
+            )
+
+    numeric = numeric.replace([np.inf, -np.inf], np.nan)
+    numeric = numeric.dropna(axis=0, how="all")
     # Keep only dates where every remaining asset has a return.
     numeric = numeric.dropna(axis=0, how="any")
-    numeric = numeric.replace([np.inf, -np.inf], np.nan).dropna(axis=0, how="any")
     if numeric.empty:
         raise OptimizationError("CSV does not contain usable numeric daily returns")
     return numeric
 
 
-def _is_index_column(name: str, series: pd.Series) -> bool:
-    lowered = name.lower()
-    if lowered in DATE_COLUMN_NAMES or lowered in {"ticker", "tickers", "asset", "symbol"}:
-        return True
-    if lowered.startswith("unnamed") or name == "":
-        return True
-    if not pd.api.types.is_numeric_dtype(series):
-        return True
-    return False
+def _is_mostly_numeric(series: pd.Series) -> bool:
+    coerced = pd.to_numeric(series, errors="coerce")
+    if len(series) == 0:
+        return False
+    return float(coerced.notna().mean()) >= 0.8
 
 
 def _looks_like_dates(values: Iterable) -> bool:
-    parsed = pd.to_datetime(pd.Index(list(values)), errors="coerce", utc=False, format="mixed")
-    if len(parsed) == 0:
+    items = [str(value).strip() for value in values]
+    if not items:
         return False
-    return float(parsed.notna().mean()) >= 0.8
+    # Plain numbers, including daily returns, are not calendar dates.
+    if _is_mostly_numeric(pd.Series(items)):
+        return False
+    parsed = pd.to_datetime(pd.Index(items), errors="coerce", utc=False, format="mixed")
+    if float(parsed.notna().mean()) < 0.8:
+        return False
+    years = parsed.dropna().year
+    if len(years) == 0:
+        return False
+    return float(((years >= 1900) & (years <= 2100)).mean()) >= 0.8
 
 
 def _stable_covariance(matrix: np.ndarray) -> np.ndarray:
@@ -262,12 +290,10 @@ def _project_weights(weights: np.ndarray, max_weight: float) -> np.ndarray:
                 break
             w[free] += gap / float(free.sum())
             w = np.maximum(w, 0.0)
-    total = float(w.sum())
-    if total <= 0:
-        raise OptimizationError("Optimizer returned invalid weights")
-    w = w / total
-    w = np.clip(w, 0.0, max_weight)
-    w = w / w.sum()
+    if abs(float(w.sum()) - 1.0) > 1e-8:
+        raise OptimizationError("Optimizer returned weights that do not sum to 1")
+    if np.any(w < -1e-12) or np.any(w > max_weight + 1e-12):
+        raise OptimizationError("Optimizer returned weights outside [0, max_weight]")
     return w
 
 
@@ -301,4 +327,8 @@ def _round_weights(weights: np.ndarray, max_weight: float) -> np.ndarray:
                 rounded[idx] = candidate
                 break
     rounded = np.clip(rounded, 0.0, max_weight)
+    if abs(float(rounded.sum()) - 1.0) > 1e-6:
+        raise OptimizationError("Optimizer returned weights that do not sum to 1")
+    if np.any(rounded > max_weight + 1e-12):
+        raise OptimizationError("Optimizer returned weights outside [0, max_weight]")
     return rounded

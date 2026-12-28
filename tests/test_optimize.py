@@ -4,7 +4,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
-from optimizer import OptimizationError, load_returns_csv, optimize_portfolio
+from optimizer import (
+    OptimizationError,
+    _looks_like_dates,
+    _project_weights,
+    load_returns_csv,
+    optimize_portfolio,
+)
 
 client = TestClient(app)
 
@@ -127,3 +133,63 @@ def test_optimize_respects_max_weight_on_frame():
 def test_empty_csv():
     with pytest.raises(OptimizationError):
         load_returns_csv(b"")
+
+
+def test_non_numeric_first_ticker_column_is_rejected():
+    csv = (
+        "AAPL,MSFT,GOOGL\n"
+        "0.01,0.02,0.00\n"
+        "bad,0.00,0.01\n"
+        "0.02,0.01,-0.01\n"
+        "0.00,0.015,0.005\n"
+    )
+    with pytest.raises(OptimizationError, match="non-numeric"):
+        load_returns_csv(csv.encode())
+    response = _post(csv.encode(), risk_level=1.0, max_weight=0.6)
+    assert response.status_code == 400
+    assert "AAPL" in response.json()["detail"]
+    assert "non-numeric" in response.json()["detail"]
+
+
+def test_daily_returns_are_not_treated_as_dates():
+    assert _looks_like_dates([0.01, -0.02, 0.03, 0.00]) is False
+    assert _looks_like_dates(["2023-01-03", "2023-01-04", "2023-01-05"]) is True
+
+
+def test_rejects_non_finite_risk_level():
+    csv = _sample_csv_bytes()
+    nan_response = client.post(
+        "/optimize-portfolio",
+        files={"file": ("returns.csv", csv, "text/csv")},
+        data={"risk_level": "nan", "max_weight": "0.2"},
+    )
+    inf_response = client.post(
+        "/optimize-portfolio",
+        files={"file": ("returns.csv", csv, "text/csv")},
+        data={"risk_level": "inf", "max_weight": "0.2"},
+    )
+    assert nan_response.status_code == 400
+    assert inf_response.status_code == 400
+    assert "risk_level" in nan_response.json()["detail"]
+    assert "risk_level" in inf_response.json()["detail"]
+
+
+def test_project_weights_respects_max_weight():
+    projected = _project_weights(np.array([0.9, 0.9, 0.9]), max_weight=0.4)
+    assert projected.max() <= 0.4 + 1e-12
+    assert abs(projected.sum() - 1.0) < 1e-8
+
+
+def test_returned_weights_remain_feasible_after_rounding():
+    response = _post(_sample_csv_bytes(), risk_level=0.008, max_weight=0.25)
+    assert response.status_code == 200, response.text
+    weights = response.json()["optimal_portfolio"]
+    assert abs(sum(weights.values()) - 1.0) < 1e-6
+    assert max(weights.values()) <= 0.25 + 1e-12
+
+    returns = load_returns_csv(_sample_csv_bytes())
+    tickers = list(returns.columns)
+    sigma = np.cov(returns.to_numpy(), rowvar=False)
+    vector = np.array([weights.get(ticker, 0.0) for ticker in tickers])
+    vol = float(np.sqrt(vector @ sigma @ vector))
+    assert vol <= 0.008 + 1e-4
