@@ -1,0 +1,98 @@
+# Portfolio Optimization Service
+
+Servicio REST en Python para estimar portafolios óptimos a partir de retornos diarios.
+
+## Método de optimización
+
+Se utiliza **optimización media-varianza (Markowitz)**:
+
+- **Objetivo**: maximizar el retorno esperado del portafolio.
+- **Métrica de riesgo**: volatilidad (desviación estándar) de los retornos diarios del portafolio.
+- **Restricciones**:
+  - Suma de pesos = 1 (fully invested)
+  - Pesos ≥ 0 (no short-selling)
+  - Peso individual ≤ `max_weight`
+  - Volatilidad diaria del portafolio ≤ `risk_level`
+
+El problema se formula en CVXPY con la restricción convexa equivalente
+`wᵀΣw ≤ risk_level²` y se resuelve con CLARABEL (SCS como respaldo).
+
+### Por qué este método
+
+- Encaja de forma directa con los parámetros del servicio: `risk_level` es un tope de riesgo y `max_weight` es un tope de concentración.
+- Maximizar retorno sujeto a un presupuesto de riesgo es un problema convexo, así que la solución es un óptimo global.
+- La volatilidad es fácil de interpretar y se estima solo con el CSV de retornos diarios.
+- No requiere opiniones de mercado adicionales, a diferencia de Black-Litterman.
+
+## Uso
+
+### Endpoint
+
+```
+POST /optimize-portfolio
+```
+
+**Content-Type**: `multipart/form-data`
+
+**Parámetros**:
+
+- `file`: CSV de retornos diarios. El formato principal es ancho: header = tickers, filas = fechas. Si la primera columna es fecha/`fecha`/índice, se ignora. También se acepta el formato transpuesto (`ticker` en la primera columna y fechas en el header), separadores `,` `;` o tab, y filas con valores faltantes (se descartan).
+- `risk_level` (float): volatilidad diaria máxima permitida, en la misma escala que los retornos del CSV (`0.01` = 1% diario).
+- `max_weight` (float): peso máximo por activo (`0 < max_weight ≤ 1`).
+
+`risk_level=1.0` es un tope muy holgado en volatilidad diaria; en ese caso el resultado se acerca al portafolio de máximo retorno sujeto solo a `max_weight`.
+
+### Ejemplo CURL
+
+```bash
+curl -X POST http://<YOUR_SERVICE_URL>/optimize-portfolio \
+  -F "file=@sample_returns.csv" \
+  -F "risk_level=1.0" \
+  -F "max_weight=0.15"
+```
+
+### Respuesta
+
+```json
+{
+  "optimal_portfolio": {
+    "AAPL": 0.12,
+    "MSFT": 0.15,
+    "GOOGL": 0.08
+  }
+}
+```
+
+Los activos con peso 0 se omiten. Si las restricciones son infactibles, la API responde `400` con el motivo (por ejemplo, `max_weight` insuficiente para 100% invertido, o `risk_level` por debajo de la volatilidad mínima alcanzable).
+
+## Instalación local
+
+```bash
+pip install -r requirements.txt
+uvicorn main:app --host 0.0.0.0 --port 8000
+```
+
+Documentación interactiva: `http://localhost:8000/docs`
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+## Despliegue
+
+El servicio es stateless y puede desplegarse en cualquier plataforma Python (Render, Railway, Fly.io, Google Cloud Run, AWS App Runner, etc.).
+
+Comando de arranque:
+
+```bash
+uvicorn main:app --host 0.0.0.0 --port $PORT
+```
+
+## Notas
+
+- Los retornos se asumen diarios. `risk_level` se interpreta como volatilidad diaria.
+- Hace falta `n_assets * max_weight ≥ 1` para poder invertir el 100% del portafolio.
+- La covarianza muestral se simetriza y se proyecta a semidefinida positiva antes de optimizar.
