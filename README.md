@@ -83,9 +83,25 @@ pytest
 
 ## Despliegue
 
-El servicio es stateless y puede desplegarse en cualquier plataforma Python (Render, Railway, Fly.io, Google Cloud Run, AWS App Runner, etc.).
+El servicio se empaqueta con el `Dockerfile` y se publica en Render con `render.yaml`.
 
-Comando de arranque:
+Render construye la imagen, arranca Uvicorn en `0.0.0.0` y usa el puerto de la variable `PORT`. El health check es `GET /health`.
+
+Para desplegar:
+
+1. En [Render](https://dashboard.render.com), crea un Blueprint y conecta `https://github.com/pacoguevara/portfolio-optimizer`.
+2. Confirma el plan `free` y despliega.
+
+Render asigna una URL pública `https://<servicio>.onrender.com`. En el plan gratuito el servicio se duerme tras 15 minutos sin tráfico; la primera petición puede tardar alrededor de un minuto.
+
+Para probar la imagen en local:
+
+```bash
+docker build -t portfolio-optimizer .
+docker run --rm -p 8000:8000 portfolio-optimizer
+```
+
+Comando de arranque del contenedor:
 
 ```bash
 uvicorn main:app --host 0.0.0.0 --port $PORT

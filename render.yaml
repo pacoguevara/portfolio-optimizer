@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: portfolio-optimizer
+    runtime: docker
+    plan: free
+    region: oregon
+    branch: main
+    autoDeployTrigger: commit
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
