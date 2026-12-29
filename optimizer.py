@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import math
 from typing import Dict, Iterable, Optional
@@ -13,6 +14,9 @@ import pandas as pd
 DATE_COLUMN_NAMES = {"date", "fecha", "time", "timestamp", "datetime", "dates"}
 MIN_OBSERVATIONS = 2
 WEIGHT_DECIMALS = 6
+WEIGHT_SCALE = 10 ** WEIGHT_DECIMALS
+WEIGHT_TICK = 10 ** (-WEIGHT_DECIMALS)
+MAX_RISK_LEVEL = 1_000_000.0
 SOLVERS = ("CLARABEL", "SCS")
 
 
@@ -27,6 +31,8 @@ def load_returns_csv(content: bytes) -> pd.DataFrame:
 
     df = _read_csv(content)
     df = _normalize_orientation(df)
+    _reject_duplicate_tickers(df.columns)
+
     df = _coerce_returns(df)
 
     if df.shape[1] < 2:
@@ -35,9 +41,6 @@ def load_returns_csv(content: bytes) -> pd.DataFrame:
         raise OptimizationError(
             f"CSV must contain at least {MIN_OBSERVATIONS} overlapping daily return rows"
         )
-    if df.columns.duplicated().any():
-        dupes = sorted({str(c) for c in df.columns[df.columns.duplicated()]})
-        raise OptimizationError(f"CSV contains duplicate tickers: {', '.join(dupes)}")
 
     return df
 
@@ -48,8 +51,10 @@ def optimize_portfolio(
     max_weight: float,
 ) -> Dict[str, float]:
     """Maximize expected return subject to volatility, budget, and weight caps."""
-    if not math.isfinite(risk_level) or risk_level <= 0:
-        raise OptimizationError("risk_level must be a positive finite number")
+    if not math.isfinite(risk_level) or risk_level <= 0 or risk_level > MAX_RISK_LEVEL:
+        raise OptimizationError(
+            f"risk_level must be a positive finite number no greater than {MAX_RISK_LEVEL:g}"
+        )
     if not math.isfinite(max_weight) or not (0 < max_weight <= 1):
         raise OptimizationError("max_weight must be between 0 and 1")
 
@@ -84,11 +89,24 @@ def optimize_portfolio(
     weights = _project_weights(weights, max_weight)
     _assert_feasible(weights, sigma, risk_level, max_weight)
 
-    rounded = _round_weights(weights, max_weight)
-    _assert_feasible(rounded, sigma, risk_level, max_weight)
+    chosen = weights
+    try:
+        rounded = _round_weights(weights, max_weight)
+        _assert_feasible(
+            rounded,
+            sigma,
+            risk_level,
+            max_weight,
+            weight_slack=WEIGHT_TICK,
+            sum_slack=WEIGHT_TICK,
+        )
+        chosen = rounded
+    except OptimizationError:
+        chosen = weights
+
     portfolio = {
         ticker: float(weight)
-        for ticker, weight in zip(tickers, rounded)
+        for ticker, weight in zip(tickers, chosen)
         if weight > 0
     }
     if abs(sum(portfolio.values()) - 1.0) > 1e-6:
@@ -111,9 +129,33 @@ def _read_csv(content: bytes) -> pd.DataFrame:
                 last_error = exc
                 continue
             if df.shape[1] >= 2:
+                _reject_duplicate_tickers(_csv_header_fields(text, sep))
                 return df
     detail = f": {last_error}" if last_error else ""
     raise OptimizationError(f"Invalid CSV file{detail}")
+
+
+def _csv_header_fields(text: str, sep: str) -> list[str]:
+    reader = csv.reader(io.StringIO(text), delimiter=sep)
+    try:
+        header = next(reader)
+    except StopIteration:
+        return []
+    return [str(field).strip() for field in header]
+
+
+def _reject_duplicate_tickers(columns: Iterable) -> None:
+    seen: Dict[str, int] = {}
+    dupes = []
+    for column in columns:
+        name = str(column).strip()
+        if not name or name.lower().startswith("unnamed"):
+            continue
+        seen[name] = seen.get(name, 0) + 1
+        if seen[name] == 2:
+            dupes.append(name)
+    if dupes:
+        raise OptimizationError(f"CSV contains duplicate tickers: {', '.join(sorted(dupes))}")
 
 
 def _normalize_orientation(df: pd.DataFrame) -> pd.DataFrame:
@@ -125,18 +167,23 @@ def _normalize_orientation(df: pd.DataFrame) -> pd.DataFrame:
     rest_headers_are_dates = _looks_like_dates(df.columns[1:])
     first_values_are_dates = _looks_like_dates(first_values)
     first_name_lower = first_name.lower()
+    first_values_are_numeric_returns = _is_mostly_numeric(first_values)
 
-    # Wide format: optional date/index column, tickers as headers.
-    if (
+    drop_label_column = (
         first_values_are_dates
-        or first_name_lower in DATE_COLUMN_NAMES
         or first_name_lower.startswith("unnamed")
         or first_name == ""
-    ):
+        or _looks_like_row_index(first_values)
+        or _looks_like_excel_serial_dates(first_values)
+        or (first_name_lower in DATE_COLUMN_NAMES and not first_values_are_numeric_returns)
+    )
+
+    # Wide format: optional date/index column, tickers as headers.
+    if drop_label_column:
         df = df.iloc[:, 1:]
     # Transposed format: tickers in the first column, dates as headers.
     elif first_name_lower in {"ticker", "tickers", "asset", "symbol"} or (
-        rest_headers_are_dates and not _is_mostly_numeric(first_values)
+        rest_headers_are_dates and not first_values_are_numeric_returns
     ):
         tickers = first_values.astype(str).str.strip()
         df = df.iloc[:, 1:]
@@ -150,8 +197,13 @@ def _normalize_orientation(df: pd.DataFrame) -> pd.DataFrame:
 
 def _coerce_returns(df: pd.DataFrame) -> pd.DataFrame:
     numeric = df.apply(pd.to_numeric, errors="coerce")
+    if bool(np.isinf(numeric.to_numpy(dtype=float)).any()):
+        raise OptimizationError("CSV contains non-finite return values")
+
     for column in df.columns:
         original = df[column]
+        if isinstance(original, pd.DataFrame):
+            raise OptimizationError(f"CSV contains duplicate tickers: {column}")
         missing = original.isna() | original.astype(str).str.strip().isin({"", "nan", "None", "NaN"})
         invalid = numeric[column].isna() & ~missing
         if bool(invalid.any()):
@@ -163,7 +215,6 @@ def _coerce_returns(df: pd.DataFrame) -> pd.DataFrame:
                 f"CSV column '{column}' does not contain numeric daily returns"
             )
 
-    numeric = numeric.replace([np.inf, -np.inf], np.nan)
     numeric = numeric.dropna(axis=0, how="all")
     # Keep only dates where every remaining asset has a return.
     numeric = numeric.dropna(axis=0, how="any")
@@ -193,6 +244,48 @@ def _looks_like_dates(values: Iterable) -> bool:
     if len(years) == 0:
         return False
     return float(((years >= 1900) & (years <= 2100)).mean()) >= 0.8
+
+
+def _numeric_series(values: Iterable) -> Optional[np.ndarray]:
+    coerced = pd.to_numeric(pd.Series(list(values)), errors="coerce")
+    if len(coerced) == 0 or float(coerced.notna().mean()) < 0.8:
+        return None
+    vals = coerced.dropna().to_numpy(dtype=float)
+    if len(vals) < 2 or not np.all(np.isfinite(vals)):
+        return None
+    return vals
+
+
+def _looks_like_row_index(values: Iterable) -> bool:
+    vals = _numeric_series(values)
+    if vals is None:
+        return False
+    if not np.allclose(vals, np.round(vals), atol=1e-9):
+        return False
+    ints = np.round(vals).astype(np.int64)
+    if ints.min() < 0:
+        return False
+    diffs = np.diff(ints)
+    if diffs.size == 0 or not np.all(diffs > 0):
+        return False
+    if float(np.median(diffs)) > 3:
+        return False
+    # Row numbers stay small; prices and Excel serials do not.
+    return bool(ints.max() <= max(len(ints) * 3, 1000))
+
+
+def _looks_like_excel_serial_dates(values: Iterable) -> bool:
+    vals = _numeric_series(values)
+    if vals is None:
+        return False
+    if not np.allclose(vals, np.round(vals), atol=1e-9):
+        return False
+    if float(vals.min()) < 10000 or float(vals.max()) > 80000:
+        return False
+    diffs = np.diff(vals)
+    if diffs.size == 0 or not np.all(diffs >= 0) or np.all(diffs == 0):
+        return False
+    return True
 
 
 def _stable_covariance(matrix: np.ndarray) -> np.ndarray:
@@ -234,6 +327,11 @@ def _solve_max_return(
 ) -> np.ndarray:
     n_assets = len(mu)
     w = cp.Variable(n_assets)
+    variance_cap = risk_level**2
+    if not math.isfinite(variance_cap):
+        raise OptimizationError(
+            f"risk_level must be a positive finite number no greater than {MAX_RISK_LEVEL:g}"
+        )
     problem = cp.Problem(
         cp.Maximize(mu @ w),
         [
@@ -241,7 +339,7 @@ def _solve_max_return(
             w >= 0,
             w <= max_weight,
             # Variance cap is DCP-equivalent to volatility <= risk_level.
-            cp.quad_form(w, sigma) <= risk_level**2,
+            cp.quad_form(w, sigma) <= variance_cap,
         ],
     )
     status = _solve(problem)
@@ -302,10 +400,12 @@ def _assert_feasible(
     sigma: np.ndarray,
     risk_level: float,
     max_weight: float,
+    weight_slack: float = 1e-6,
+    sum_slack: float = 1e-6,
 ) -> None:
-    if np.any(weights < -1e-8) or np.any(weights > max_weight + 1e-6):
+    if np.any(weights < -1e-8) or np.any(weights > max_weight + weight_slack):
         raise OptimizationError("Optimizer returned weights outside [0, max_weight]")
-    if abs(float(weights.sum()) - 1.0) > 1e-6:
+    if abs(float(weights.sum()) - 1.0) > sum_slack:
         raise OptimizationError("Optimizer returned weights that do not sum to 1")
     vol = float(np.sqrt(max(weights @ sigma @ weights, 0.0)))
     if vol > risk_level + 1e-5:
@@ -315,20 +415,72 @@ def _assert_feasible(
         )
 
 
+def _max_weight_ticks(max_weight: float) -> int:
+    return max(int(math.ceil(max_weight * WEIGHT_SCALE - 1e-9)), 0)
+
+
 def _round_weights(weights: np.ndarray, max_weight: float) -> np.ndarray:
-    rounded = np.round(weights, WEIGHT_DECIMALS)
-    rounded[rounded <= 10 ** (-WEIGHT_DECIMALS)] = 0.0
-    residual = round(1.0 - float(rounded.sum()), WEIGHT_DECIMALS)
-    if residual != 0:
-        order = np.argsort(-rounded)
-        for idx in order:
-            candidate = round(float(rounded[idx] + residual), WEIGHT_DECIMALS)
-            if 0 <= candidate <= max_weight + 1e-12:
-                rounded[idx] = candidate
-                break
-    rounded = np.clip(rounded, 0.0, max_weight)
-    if abs(float(rounded.sum()) - 1.0) > 1e-6:
+    raw_weights = np.clip(np.asarray(weights, dtype=float), 0.0, None)
+    n_assets = int(raw_weights.size)
+    max_ticks = _max_weight_ticks(max_weight)
+    if n_assets == 0 or n_assets * max_ticks < WEIGHT_SCALE:
         raise OptimizationError("Optimizer returned weights that do not sum to 1")
-    if np.any(rounded > max_weight + 1e-12):
+
+    raw = np.minimum(raw_weights, max_weight) * WEIGHT_SCALE
+    raw = np.minimum(raw, float(max_ticks))
+    ticks = np.floor(raw + 1e-12).astype(int)
+    ticks = np.clip(ticks, 0, max_ticks)
+    remainders = raw - np.floor(raw + 1e-12)
+
+    shortfall = WEIGHT_SCALE - int(ticks.sum())
+    if shortfall > 0:
+        _distribute_ticks(ticks, remainders, shortfall, max_ticks, add=True)
+    elif shortfall < 0:
+        _distribute_ticks(ticks, remainders, -shortfall, max_ticks, add=False)
+
+    if int(ticks.sum()) != WEIGHT_SCALE:
+        raise OptimizationError("Optimizer returned weights that do not sum to 1")
+    if np.any(ticks < 0) or np.any(ticks > max_ticks):
         raise OptimizationError("Optimizer returned weights outside [0, max_weight]")
-    return rounded
+    return ticks.astype(float) / WEIGHT_SCALE
+
+
+def _distribute_ticks(
+    ticks: np.ndarray,
+    remainders: np.ndarray,
+    amount: int,
+    max_ticks: int,
+    add: bool,
+) -> None:
+    if amount <= 0:
+        return
+    if add:
+        order = np.argsort(-remainders)
+    else:
+        order = np.argsort(remainders)
+    for idx in order:
+        if amount <= 0:
+            break
+        if add:
+            room = max_ticks - int(ticks[idx])
+        else:
+            room = int(ticks[idx])
+        if room <= 0:
+            continue
+        delta = min(room, amount)
+        ticks[idx] += delta if add else -delta
+        amount -= delta
+    if amount > 0:
+        # Second pass ignores remainder order and uses any remaining capacity.
+        for idx in range(len(ticks)):
+            if amount <= 0:
+                break
+            if add:
+                room = max_ticks - int(ticks[idx])
+            else:
+                room = int(ticks[idx])
+            if room <= 0:
+                continue
+            delta = min(room, amount)
+            ticks[idx] += delta if add else -delta
+            amount -= delta

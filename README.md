@@ -96,3 +96,6 @@ uvicorn main:app --host 0.0.0.0 --port $PORT
 - Los retornos se asumen diarios. `risk_level` se interpreta como volatilidad diaria.
 - Hace falta `n_assets * max_weight ≥ 1` para poder invertir el 100% del portafolio.
 - La covarianza muestral se simetriza y se proyecta a semidefinida positiva antes de optimizar.
+- Se ignoran columnas de fecha, índice de filas y seriales de Excel. Un ticker llamado `TIME` o `DATE` se conserva si contiene retornos numéricos.
+- Los tickers duplicados, los valores `inf` y los archivos de más de 5 MB se rechazan con `400`.
+- `risk_level` debe ser finito, positivo y no mayor que `1000000`.

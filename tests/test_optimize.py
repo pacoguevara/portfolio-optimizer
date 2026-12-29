@@ -193,3 +193,107 @@ def test_returned_weights_remain_feasible_after_rounding():
     vector = np.array([weights.get(ticker, 0.0) for ticker in tickers])
     vol = float(np.sqrt(vector @ sigma @ vector))
     assert vol <= 0.008 + 1e-4
+
+
+def _equal_cap_csv(n_assets: int, n_rows: int = 12) -> bytes:
+    rng = np.random.default_rng(n_assets)
+    columns = [f"T{i}" for i in range(n_assets)]
+    frame = pd.DataFrame(rng.normal(0.0003, 0.01, size=(n_rows, n_assets)), columns=columns)
+    return frame.to_csv(index=False).encode()
+
+
+def test_max_weight_equal_to_one_over_n_is_feasible():
+    for n_assets in (3, 6, 7, 9, 12):
+        max_weight = 1.0 / n_assets
+        response = _post(_equal_cap_csv(n_assets), risk_level=1.0, max_weight=max_weight)
+        assert response.status_code == 200, (n_assets, response.text)
+        weights = response.json()["optimal_portfolio"]
+        assert abs(sum(weights.values()) - 1.0) < 1e-9
+        assert max(weights.values()) <= max_weight + 1e-6
+        assert min(weights.values()) > 0
+
+
+def test_named_index_column_is_dropped():
+    csv = (
+        "index,AAPL,MSFT,GOOGL\n"
+        "0,0.01,0.02,0.00\n"
+        "1,-0.01,0.00,0.01\n"
+        "2,0.02,0.01,-0.01\n"
+        "3,0.00,0.015,0.005\n"
+    )
+    returns = load_returns_csv(csv.encode())
+    assert list(returns.columns) == ["AAPL", "MSFT", "GOOGL"]
+    response = _post(csv.encode(), risk_level=1.0, max_weight=0.6)
+    assert response.status_code == 200, response.text
+    assert "index" not in response.json()["optimal_portfolio"]
+
+
+def test_excel_serial_date_column_is_dropped():
+    csv = (
+        "Day,AAPL,MSFT,GOOGL\n"
+        "44927,0.01,0.02,0.00\n"
+        "44928,-0.01,0.00,0.01\n"
+        "44929,0.02,0.01,-0.01\n"
+        "44930,0.00,0.015,0.005\n"
+    )
+    returns = load_returns_csv(csv.encode())
+    assert list(returns.columns) == ["AAPL", "MSFT", "GOOGL"]
+    response = _post(csv.encode(), risk_level=1.0, max_weight=0.6)
+    assert response.status_code == 200, response.text
+    assert "Day" not in response.json()["optimal_portfolio"]
+
+
+def test_time_and_date_tickers_with_numeric_returns_are_kept():
+    csv = "TIME,DATE,GOOGL\n0.01,0.02,0.00\n-0.01,0.00,0.01\n0.02,0.01,-0.01\n0.00,0.015,0.005\n"
+    returns = load_returns_csv(csv.encode())
+    assert list(returns.columns) == ["TIME", "DATE", "GOOGL"]
+
+
+def test_duplicate_tickers_are_rejected():
+    wide = "AAPL,MSFT,AAPL\n0.01,0.02,0.03\n-0.01,0.00,0.01\n0.02,0.01,-0.01\n0.00,0.015,0.005\n"
+    spaced = "AAPL,MSFT, AAPL\n0.01,0.02,0.03\n-0.01,0.00,0.01\n0.02,0.01,-0.01\n0.00,0.015,0.005\n"
+    transposed = (
+        "ticker,2023-01-03,2023-01-04,2023-01-05,2023-01-06\n"
+        "AAPL,0.01,-0.01,0.02,0.00\n"
+        "AAPL,0.02,0.00,0.01,0.015\n"
+        "GOOGL,0.00,0.01,-0.01,0.005\n"
+    )
+    for csv in (wide, spaced, transposed):
+        with pytest.raises(OptimizationError, match="duplicate tickers"):
+            load_returns_csv(csv.encode())
+        response = _post(csv.encode(), risk_level=1.0, max_weight=0.6)
+        assert response.status_code == 400
+        assert "duplicate tickers" in response.json()["detail"]
+
+
+def test_rejects_non_finite_returns():
+    csv = "AAPL,MSFT,GOOGL\ninf,0.02,0.00\n-0.01,0.00,0.01\n0.02,0.01,-0.01\n0.00,0.015,0.005\n"
+    with pytest.raises(OptimizationError, match="non-finite"):
+        load_returns_csv(csv.encode())
+    response = _post(csv.encode(), risk_level=1.0, max_weight=0.6)
+    assert response.status_code == 400
+    assert "non-finite" in response.json()["detail"]
+
+
+def test_rejects_oversized_risk_level():
+    response = _post(_sample_csv_bytes(), risk_level=1e155, max_weight=0.15)
+    assert response.status_code == 400
+    assert "risk_level" in response.json()["detail"]
+
+
+def test_rejects_oversized_csv():
+    oversized = b"AAPL,MSFT\n" + b"0" * (5 * 1024 * 1024)
+    response = _post(oversized, risk_level=1.0, max_weight=0.6)
+    assert response.status_code == 400
+    assert "5 MB" in response.json()["detail"]
+
+
+def test_unexpected_errors_do_not_leak_internals(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("secret solver state")
+
+    monkeypatch.setattr("main.solve_portfolio", boom)
+    response = _post(_sample_csv_bytes(), risk_level=1.0, max_weight=0.15)
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Optimization failed"
+    assert "secret solver state" not in response.text
