@@ -45,7 +45,7 @@ POST /optimize-portfolio
 ### Ejemplo CURL
 
 ```bash
-curl -X POST http://<YOUR_SERVICE_URL>/optimize-portfolio \
+curl -X POST https://portfolio-optimizer-h0tm.onrender.com/optimize-portfolio \
   -F "file=@sample_returns.csv" \
   -F "risk_level=1.0" \
   -F "max_weight=0.15"
@@ -56,9 +56,13 @@ curl -X POST http://<YOUR_SERVICE_URL>/optimize-portfolio \
 ```json
 {
   "optimal_portfolio": {
-    "AAPL": 0.12,
+    "AAPL": 0.15,
     "MSFT": 0.15,
-    "GOOGL": 0.08
+    "GOOGL": 0.15,
+    "META": 0.15,
+    "NVDA": 0.15,
+    "JPM": 0.15,
+    "XOM": 0.1
   }
 }
 ```
@@ -72,7 +76,9 @@ pip install -r requirements.txt
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-Documentación interactiva: `http://localhost:8000/docs`
+Documentación interactiva local: `http://localhost:8000/docs`
+
+Documentación del servicio desplegado: `https://portfolio-optimizer-h0tm.onrender.com/docs`
 
 ### Tests
 
@@ -92,7 +98,9 @@ Para desplegar:
 1. En [Render](https://dashboard.render.com), crea un Blueprint y conecta `https://github.com/pacoguevara/portfolio-optimizer`.
 2. Confirma el plan `free` y despliega.
 
-Render asigna una URL pública `https://<servicio>.onrender.com`. En el plan gratuito el servicio se duerme tras 15 minutos sin tráfico; la primera petición puede tardar alrededor de un minuto.
+URL pública: `https://portfolio-optimizer-h0tm.onrender.com`
+
+En el plan gratuito el servicio se duerme tras 15 minutos sin tráfico; la primera petición puede tardar alrededor de un minuto.
 
 Para probar la imagen en local:
 
