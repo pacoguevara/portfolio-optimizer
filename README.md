@@ -89,15 +89,6 @@ pytest
 
 ## Despliegue
 
-El servicio se empaqueta con el `Dockerfile` y se publica en Render con `render.yaml`.
-
-Render construye la imagen, arranca Uvicorn en `0.0.0.0` y usa el puerto de la variable `PORT`. El health check es `GET /health`.
-
-Para desplegar:
-
-1. En [Render](https://dashboard.render.com), crea un Blueprint y conecta `https://github.com/pacoguevara/portfolio-optimizer`.
-2. Confirma el plan `free` y despliega.
-
 URL pública: `https://portfolio-optimizer-h0tm.onrender.com`
 
 En el plan gratuito el servicio se duerme tras 15 minutos sin tráfico; la primera petición puede tardar alrededor de un minuto.
